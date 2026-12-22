@@ -2,7 +2,9 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { buildNote, isPrCreate, isTestCommand, lineDelta, prUrl, withNote } from '../hooks/note.ts'
-import { MCP_MERGE, judge, mergeFromMcp, parseMerge, stepsFromMakefile, stepsFromWorkflow } from '../hooks/steps.ts'
+import { MCP_MERGE, judge, mergeFromMcp, parseMerges, stepsFromMakefile, stepsFromWorkflow } from '../hooks/steps.ts'
+
+const parseMerge = (command: string) => parseMerges(command)[0]
 
 const CI = `name: CI
 on: [pull_request]
@@ -74,7 +76,54 @@ describe('parseMerge', () => {
     expect(parseMerge(`cat > /tmp/b <<EOF\ngh pr merge 9\nEOF`)).toBeUndefined()
   })
 
+  test('finds every merge in a command, each in its own folder', async () => {
+    const found = (c: string) => parseMerges(c).map(m => [m.selector, m.cwd])
+    expect(found('gh pr merge 5 && gh pr merge 6')).toEqual([['5', undefined], ['6', undefined]])
+    expect(found('gh pr merge 5 --auto; gh pr merge 6')).toEqual([['6', undefined]])
+    expect(found('git push\ngh pr merge 5')).toEqual([['5', undefined]])
+    expect(found('cd /a && gh pr merge 5; cd ../b && gh pr merge 6')).toEqual([['5', '/a'], ['6', '/a/../b']])
+    expect(found('(cd /a && gh pr merge 5); gh pr merge 6')).toEqual([['5', '/a'], ['6', undefined]])
+  })
+
+  test('sees through prefixes, subshells, line breaks, redirections and comments', async () => {
+    for (const c of [
+      'GH_TOKEN=x gh pr merge 5',
+      'GH_TOKEN="a b" gh pr merge 5',
+      '(gh pr merge 5)',
+      'out=$(gh pr merge 5)',
+      '{ gh pr merge 5; }',
+      'if true; then gh pr merge 5; fi',
+      'timeout 60 gh pr merge 5',
+      '/opt/homebrew/bin/gh pr merge 5',
+      'gh pr merge \\\n  --squash 5',
+      'gh pr merge 5 # not --auto',
+      "# don't wait\ngh pr merge 5 # it's fine",
+      'cat > b <<EOF && gh pr merge 5\ntext\nEOF',
+    ]) expect([c, parseMerges(c).map(m => m.selector)]).toEqual([c, ['5']])
+    expect(parseMerges('gh pr merge --squash 2>&1 | tail -5')).toEqual([{}])
+    expect(parseMerges('gh pr merge --squash > /tmp/out')).toEqual([{}])
+    expect(parseMerges('# gh pr merge 5')).toEqual([])
+  })
+
+  test('reads the repo from every form gh accepts', async () => {
+    for (const c of ['gh pr merge 5 --repo="o/r"', 'gh pr -R o/r merge 5', 'gh pr merge 5 -Ro/r', 'GH_REPO=o/r gh pr merge 5']) {
+      expect([c, parseMerges(c)]).toEqual([c, [{ selector: '5', repo: 'o/r' }]])
+    }
+  })
+
+  test('reads gh api merges, but not a check of whether a PR is merged', async () => {
+    expect(parseMerges('gh api -X PUT repos/o/r/pulls/5/merge')).toEqual([{ selector: '5', repo: 'o/r' }])
+    expect(parseMerges('gh api /repos/o/r/pulls/5/merge --method=put -f merge_method=squash')).toEqual([{ selector: '5', repo: 'o/r' }])
+    expect(parseMerges("gh api -XPUT 'repos/{owner}/{repo}/pulls/5/merge'")).toEqual([{ selector: '5' }])
+    expect(parseMerges(`gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }'`)).toEqual([{ unknown: true }])
+    expect(parseMerges('gh api repos/o/r/pulls/5/merge')).toEqual([])
+    expect(parseMerges('gh api -X PUT repos/o/r/pulls/5/update-branch')).toEqual([])
+  })
+
   test('reads an MCP merge tool call', async () => {
+    expect(MCP_MERGE.test('mcp__a8b6__MergePullRequest')).toBe(true)
+    expect(MCP_MERGE.test('mcp__a8b6__EnablePullRequestAutoMerge')).toBe(false)
+    expect(mergeFromMcp({ pullRequest: { id: 'a-uuid' } })).toEqual({ unknown: true })
     expect(MCP_MERGE.test('mcp__a8b6__merge_pull_request')).toBe(true)
     expect(MCP_MERGE.test('mcp__a8b6__get_pull_request')).toBe(false)
     expect(mergeFromMcp({ owner: 'KZ-HQ', repo: 'my-app', pull_number: 58 })).toEqual({ selector: '58', repo: 'KZ-HQ/my-app' })
@@ -90,7 +139,7 @@ describe('judge', () => {
   })
 })
 
-function engine(on: On, checks: string) {
+function engine(on: On, checks: string | ((argv: readonly string[]) => string)) {
   let merged = false
   on('session.cwd', () => ({ value: '/repo' }))
   on('ui.toast', () => ({ value: undefined }))
@@ -103,7 +152,7 @@ function engine(on: On, checks: string) {
     if (e.argv[0].endsWith('/gh')) dirs.push(e.init?.cwd)
     const sub = e.argv.slice(1, 3).join(' ')
     const stdout =
-      e.argv[0] === '/bin/zsh' ? '/opt/homebrew/bin/gh\n' : sub === 'pr view' ? '{"number":32,"isDraft":false,"state":"OPEN"}' : checks
+      e.argv[0] === '/bin/zsh' ? '/opt/homebrew/bin/gh\n' : sub === 'pr view' ? '{"number":32,"isDraft":false,"state":"OPEN"}' : typeof checks === 'string' ? checks : checks(e.argv)
 
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -160,6 +209,34 @@ describe('merge hook', () => {
     expect(merged).toBe(false)
     expect(String(r.deny ?? r.text)).toMatch(/CI failed on PR 58/)
   })
+
+  test('holds a chained command when a later PR fails CI', async ($, on) => {
+    const didMerge = engine(on, argv => `[{"name":"verify","bucket":"${argv[3] === '6' ? 'fail' : 'pass'}"}]`)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr merge 5 && gh pr merge 6' })
+    expect(didMerge()).toBe(false)
+    expect(String(r.deny ?? r.text)).toMatch(/CI failed on PR 6: verify/)
+  })
+
+  for (const answer of ['Merge anyway', "Don't merge"]) {
+    test(`asks about a Linear merge, which names no GitHub PR: ${answer}`, async ($, on) => {
+      engine(on, '[]')
+      let merged = false
+      // $.ui.ask reaches the user through the AskUserQuestion tool
+      on('tool.call', { tool: 'AskUserQuestion' }, (_$, e) => {
+        const { questions } = e as unknown as { questions: { question: string }[] }
+
+        return { result: { questions, answers: { [questions[0]!.question]: answer } } } as never
+      })
+      on('tool.call', { tool: 'mcp__linear__MergePullRequest' }, () => {
+        merged = true
+
+        return { result: 'merged' }
+      })
+      const r = await $.tool.call({ tool: 'mcp__linear__MergePullRequest', pullRequest: { id: 'a-uuid' } } as never)
+      expect(merged).toBe(answer === 'Merge anyway')
+      if (!merged) expect(String(r.deny ?? r.text)).toMatch(/doesn't name a GitHub PR/)
+    })
+  }
 
   test('lets the merge through when every check passed', async ($, on) => {
     const didMerge = engine(on, '[{"name":"verify","bucket":"pass","state":"SUCCESS"}]')

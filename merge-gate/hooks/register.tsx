@@ -1,6 +1,6 @@
 import type { EngineInterface, On, Register } from 'claude-code'
 
-import { MCP_MERGE, judge, mergeFromMcp, parseMerge, stepsFromMakefile, stepsFromPackage, stepsFromWorkflow } from './steps.ts'
+import { MCP_MERGE, judge, mergeFromMcp, parseMerges, stepsFromMakefile, stepsFromPackage, stepsFromWorkflow } from './steps.ts'
 import type { Check, Merge, Step } from './steps.ts'
 import { buildNote, isPrCreate, isTestCommand, lineDelta, prUrl, withNote } from './note.ts'
 
@@ -105,6 +105,11 @@ async function mergeCwd($: EngineInterface, dir: string | undefined): Promise<st
 
 // Undefined lets the merge go ahead; a string is why it is held.
 async function gate($: EngineInterface, merge: Merge): Promise<string | undefined> {
+  if (merge.unknown) {
+    return (await ask($, "merge-gate can't tell which GitHub PR this merges, so CI wasn't checked. Merge anyway?"))
+      ? undefined
+      : "merge-gate: this merge doesn't name a GitHub PR, so CI couldn't be checked, and the user didn't approve merging blind. Use `gh pr merge <number>` instead."
+  }
   const cwd = await mergeCwd($, merge.cwd)
   if (!(await $.fs.exists(cwd))) return `merge-gate: the merge runs in ${cwd}, which does not exist, so CI could not be checked.`
   const target = [...(merge.selector ? [merge.selector] : []), ...(merge.repo ? ['--repo', merge.repo] : [])]
@@ -341,8 +346,8 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     count($, 'tool.call{Bash}')
-    const merge = parseMerge(e.command)
-    if (!merge) {
+    const merges = parseMerges(e.command)
+    if (merges.length === 0) {
       const testRun = isTestCommand(e.command)
       const create = isPrCreate(e.command)
       const r = await next(e)
@@ -355,9 +360,13 @@ export const register: Register = on => {
 
       return r
     }
-    const deny = await gate($, merge)
+    // One held merge holds the whole command
+    for (const merge of merges) {
+      const deny = await gate($, merge)
+      if (deny !== undefined) return { deny }
+    }
 
-    return deny === undefined ? next(e) : { deny }
+    return next(e)
   }).catch(($, e, next) => (next.called ? next(e) : heldOnError(next.error)))
 
   // The same gate for a merge through an MCP server's tool
@@ -374,9 +383,7 @@ export const register: Register = on => {
       return r
     }
     if (!MCP_MERGE.test(String(e.tool)) || !String(e.tool).startsWith('mcp__')) return next(e)
-    const merge = mergeFromMcp(e as unknown as Record<string, unknown>)
-    if (!merge) return next(e)
-    const deny = await gate($, merge)
+    const deny = await gate($, mergeFromMcp(e as unknown as Record<string, unknown>))
 
     return deny === undefined ? next(e) : { deny }
   }).catch(($, e, next) => (next.called ? next(e) : heldOnError(next.error)))
